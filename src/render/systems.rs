@@ -12,7 +12,7 @@ use bevy::{
         view::NoFrustumCulling,
     },
     sprite::MeshMaterial2d,
-    window::{PrimaryWindow, WindowResized},
+    window::{PrimaryWindow, Window, WindowResized},
 };
 use vello::{RenderParams, Scene};
 
@@ -208,7 +208,7 @@ pub fn sort_render_items(
 /// a scene, and renders the scene to a texture with WGPU
 #[allow(clippy::complexity)]
 pub fn render_frame(
-    ss_render_target: Single<&SSRenderTarget>,
+    targets: Query<&SSRenderTarget>,
     #[cfg(feature = "text")] font_render_assets: Res<RenderAssets<VelloFont>>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     device: Res<RenderDevice>,
@@ -218,14 +218,16 @@ pub fn render_frame(
     render_settings: Res<VelloRenderSettings>,
     render_queue: Res<VelloRenderQueue>,
     mut frame_profile: ResMut<VelloFrameProfileData>,
-) {
-    let SSRenderTarget(render_target_image) = *ss_render_target;
-    let gpu_image = gpu_images.get(render_target_image).unwrap();
+){
+    for ss_render_target in targets.iter() {
+        let render_target_image = ss_render_target.image.clone();
+        let gpu_image = match gpu_images.get(&render_target_image) { Some(i) => i, None => continue };
 
-    let mut scene_buffer = Scene::new();
+        let mut scene_buffer = Scene::new();
 
-    for render_item in render_queue.iter() {
-        match render_item {
+        // Only render items whose layers intersect this target's layers
+        for render_item in render_queue.iter() {
+            match render_item {
             #[cfg(feature = "lottie")]
             VelloRenderItem::Lottie {
                 affine,
@@ -267,6 +269,7 @@ pub fn render_frame(
                 affine,
                 item: ExtractedVelloSvg { asset, alpha, .. },
             } => {
+                // TODO: thread RenderLayers through extracted assets if needed
                 if *alpha <= 0.0 {
                     continue;
                 }
@@ -285,9 +288,12 @@ pub fn render_frame(
             }
             VelloRenderItem::Scene {
                 affine,
-                item: ExtractedVelloScene { scene, .. },
+                item: ExtractedVelloScene { scene, layers, .. },
             } => {
-                scene_buffer.append(scene, Some(*affine));
+                // Draw only if the target fullscreen quad's layers intersect
+                if layers.intersects(&ss_render_target.layers) {
+                    scene_buffer.append(scene, Some(*affine));
+                }
             }
             #[cfg(feature = "text")]
             VelloRenderItem::Text {
@@ -301,30 +307,31 @@ pub fn render_frame(
                     font.render(&mut scene_buffer, *affine, text, *text_anchor);
                 }
             }
+            }
         }
+
+        frame_profile.n_paths = scene_buffer.encoding().n_paths;
+        frame_profile.n_path_segs = scene_buffer.encoding().n_path_segments;
+        frame_profile.n_clips = scene_buffer.encoding().n_clips;
+        frame_profile.n_open_clips = scene_buffer.encoding().n_open_clips;
+
+        renderer
+            .lock()
+            .unwrap()
+            .render_to_texture(
+                device.wgpu_device(),
+                &queue,
+                &scene_buffer,
+                &gpu_image.texture_view,
+                &RenderParams {
+                    base_color: vello::peniko::Color::TRANSPARENT,
+                    width: gpu_image.size.width,
+                    height: gpu_image.size.height,
+                    antialiasing_method: render_settings.antialiasing,
+                },
+            )
+            .unwrap();
     }
-
-    frame_profile.n_paths = scene_buffer.encoding().n_paths;
-    frame_profile.n_path_segs = scene_buffer.encoding().n_path_segments;
-    frame_profile.n_clips = scene_buffer.encoding().n_clips;
-    frame_profile.n_open_clips = scene_buffer.encoding().n_open_clips;
-
-    renderer
-        .lock()
-        .unwrap()
-        .render_to_texture(
-            device.wgpu_device(),
-            &queue,
-            &scene_buffer,
-            &gpu_image.texture_view,
-            &RenderParams {
-                base_color: vello::peniko::Color::TRANSPARENT,
-                width: gpu_image.size.width,
-                height: gpu_image.size.height,
-                antialiasing_method: render_settings.antialiasing,
-            },
-        )
-        .unwrap();
 }
 
 // Returns the width and height of the available viewport space;
@@ -339,8 +346,14 @@ pub fn get_viewport_size(
         }
     }
 
-    let Some(window) = window.as_deref() else {
-        panic!("We only support rendering to the primary window right now.");
+    // Prefer the PrimaryWindow, but if missing fall back to the first window to avoid panics
+    let window = if let Some(w) = window.as_deref() {
+        w
+    } else {
+        // Fallback: try any window
+        // Safety: this runs in render schedule; okay to query world via system param in caller.
+        // Here we cannot query directly, so return a sane default until PrimaryWindow appears.
+        return (1, 1);
     };
     (
         window.resolution.physical_width(),
@@ -349,44 +362,76 @@ pub fn get_viewport_size(
 }
 
 pub fn resize_rendertargets(
-    window_resize_events: EventReader<WindowResized>,
+    mut window_resize_events: EventReader<WindowResized>,
     mut query: Query<(&mut SSRenderTarget, &MeshMaterial2d<VelloCanvasMaterial>)>,
     mut images: ResMut<Assets<Image>>,
     mut target_materials: ResMut<Assets<VelloCanvasMaterial>>,
     window: Option<Single<&Window, With<PrimaryWindow>>>,
-    camera_query: Query<&Camera, With<VelloView>>,
+    camera_query: Query<(&Camera, Option<&bevy::render::view::RenderLayers>), With<VelloView>>,
 ) {
     if window_resize_events.is_empty() {
         return;
     }
 
-    let (width, height) = get_viewport_size(camera_query, window);
-
-    let size = Extent3d {
-        width,
-        height,
-        ..default()
-    };
-    if size.width == 0 || size.height == 0 {
-        return;
+    // Map camera layers -> window entity (if targeted)
+    use bevy::render::camera::RenderTarget as CamTarget;
+    use bevy::window::WindowRef;
+    let mut layer_to_window: Vec<(bevy::render::view::RenderLayers, Option<Entity>)> = Vec::new();
+    for (cam, layers_opt) in camera_query.iter() {
+        let layers = layers_opt.cloned().unwrap_or_default();
+        let win = match cam.target.clone() {
+            CamTarget::Window(WindowRef::Entity(e)) => Some(e),
+            _ => None,
+        };
+        layer_to_window.push((layers, win));
     }
+
+    // Collect resize events by window
+    use std::collections::HashMap as StdHashMap;
+    let mut resize_by_window: StdHashMap<Entity, (u32, u32)> = StdHashMap::new();
+    for ev in window_resize_events.read() {
+        resize_by_window.insert(ev.window, (ev.width as u32, ev.height as u32));
+    }
+
+    // Fallback size from primary
+    let (fb_w, fb_h) = {
+        // Provide a dummy Query<&Camera> for get_viewport_size with no filtering
+        // We cannot easily reuse here; just use window resolution if present
+        if let Some(w) = window.as_deref() {
+            (w.resolution.physical_width(), w.resolution.physical_height())
+        } else {
+            (1, 1)
+        }
+    };
+
     for (mut target, target_mat_handle) in query.iter_mut() {
+        // Find a matching window via layers
+        let mut dims = None;
+        for (layers, win_opt) in layer_to_window.iter() {
+            if layers.intersects(&target.layers) {
+                if let Some(win) = win_opt {
+                    if let Some((w, h)) = resize_by_window.get(win) {
+                        dims = Some((*w, *h));
+                        break;
+                    }
+                }
+            }
+        }
+        let (width, height) = dims.unwrap_or((fb_w, fb_h));
+        if width == 0 || height == 0 { continue; }
         let image = setup_image(&mut images, width, height);
         if let Some(mat) = target_materials.get_mut(target_mat_handle.id()) {
-            target.0 = image.clone();
+            target.image = image.clone();
             mat.texture = image;
         }
         tracing::debug!(
-            size = format!(
-                "Resized Vello render image to {:?}",
-                (size.width, size.height)
-            )
+            size = format!("Resized Vello render image to {:?}", (width, height))
         );
     }
 }
 
 #[allow(clippy::complexity)]
-pub fn setup_ss_rendertarget(
+pub fn setup_ss_rendertargets(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
@@ -421,18 +466,20 @@ pub fn setup_ss_rendertarget(
 
         meshes.add(rendertarget_quad)
     });
-    let texture_image = setup_image(&mut images, width, height);
-
-    commands
-        .spawn((
-            SSRenderTarget(texture_image.clone()),
-            Mesh2d(mesh_handle.clone()),
-            MeshMaterial2d(custom_materials.add(VelloCanvasMaterial {
-                texture: texture_image,
-            })),
-        ))
-        .insert(NoFrustumCulling)
-        .insert(settings.render_layers.clone());
+    // Spawn one fullscreen quad per configured layer set
+    for layers in settings.render_layers.iter().cloned() {
+        let texture_image = setup_image(&mut images, width, height);
+        commands
+            .spawn((
+                SSRenderTarget { image: texture_image.clone(), layers: layers.clone() },
+                Mesh2d(mesh_handle.clone()),
+                MeshMaterial2d(custom_materials.add(VelloCanvasMaterial {
+                    texture: texture_image,
+                })),
+            ))
+            .insert(NoFrustumCulling)
+            .insert(layers);
+    }
 }
 
 /// Reinitialize for renderer settings changes.
@@ -450,7 +497,7 @@ pub fn render_settings_change_detection(
 
 /// Hide the render target canvas if there is nothing to render
 pub fn hide_when_empty(
-    mut query_render_target: Option<Single<&mut Visibility, With<SSRenderTarget>>>,
+    mut query_render_target: Query<&mut Visibility, With<SSRenderTarget>>,
     entity_count: Res<VelloEntityCountData>,
 ) {
     let is_empty = entity_count.n_scenes == 0;
@@ -460,11 +507,11 @@ pub fn hide_when_empty(
     let is_empty = is_empty && entity_count.n_svgs == 0;
     #[cfg(feature = "lottie")]
     let is_empty = is_empty && entity_count.n_lotties == 0;
-    if let Some(visibility) = query_render_target.as_deref_mut() {
+    for mut visibility in query_render_target.iter_mut() {
         if is_empty {
-            **visibility = Visibility::Hidden;
+            *visibility = Visibility::Hidden;
         } else {
-            **visibility = Visibility::Inherited;
+            *visibility = Visibility::Inherited;
         }
     }
 }

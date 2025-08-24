@@ -8,8 +8,9 @@ use crate::{
 
 #[derive(Clone)]
 pub struct VelloPlugin {
-    /// The render layers that will be used for the Vello canvas mesh.
-    pub canvas_render_layers: RenderLayers,
+    /// The render layers that will be used for the Vello canvas meshes.
+    /// Each entry spawns a separate SSRenderTarget fullscreen quad.
+    pub canvas_render_layers: Vec<RenderLayers>,
 
     /// Use CPU instead of GPU
     pub use_cpu: bool,
@@ -33,9 +34,7 @@ impl Default for VelloPlugin {
 impl Plugin for VelloPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(VelloRenderPlugin {
-            canvas_settings: VelloCanvasSettings {
-                render_layers: self.canvas_render_layers.clone(),
-            },
+            canvas_settings: VelloCanvasSettings { render_layers: self.canvas_render_layers.clone() },
             render_settings: VelloRenderSettings {
                 use_cpu: self.use_cpu,
                 antialiasing: self.antialiasing,

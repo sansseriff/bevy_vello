@@ -197,10 +197,20 @@ impl Default for VelloRenderSettings {
 }
 
 /// Canvas settings for Vello.
-#[derive(Resource, Clone, Debug, Default, PartialEq)]
+/// Supports spawning one fullscreen canvas mesh per provided RenderLayers.
+#[derive(Resource, Clone, Debug, PartialEq)]
 pub(crate) struct VelloCanvasSettings {
-    /// The render layers that will be used for the Vello canvas mesh.
-    pub render_layers: RenderLayers,
+    /// The render layers that will be used for the Vello canvas meshes.
+    /// A separate SSRenderTarget will be spawned for each entry.
+    pub render_layers: Vec<RenderLayers>,
+}
+
+impl Default for VelloCanvasSettings {
+    fn default() -> Self {
+        Self {
+            render_layers: vec![RenderLayers::layer(1)],
+        }
+    }
 }
 
 /// Add this to any renderable vello asset to skip encoding that renderable.

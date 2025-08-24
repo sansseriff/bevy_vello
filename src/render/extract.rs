@@ -25,6 +25,7 @@ pub struct ExtractedVelloScene {
     pub screen_space: Option<VelloScreenSpace>,
     pub skip_scaling: Option<SkipScaling>,
     pub z_index: Option<ZIndex>,
+    pub layers: RenderLayers,
 }
 
 pub fn extract_scenes(
@@ -87,6 +88,7 @@ pub fn extract_scenes(
                     screen_space: screen_space.cloned(),
                     skip_scaling: skip_scaling.cloned(),
                     z_index: z_index.cloned(),
+                    layers: asset_render_layers.clone(),
                 })
                 .insert(TemporaryRenderEntity);
             n_scenes += 1;
@@ -109,8 +111,11 @@ pub fn sync_frame_profile(render_data: Res<VelloFrameProfileData>, mut world: Re
 }
 
 /// A screenspace render target. We use a resizable fullscreen quad.
-#[derive(Component, Default)]
-pub struct SSRenderTarget(pub Handle<Image>);
+#[derive(Component, Default, Clone)]
+pub struct SSRenderTarget {
+    pub image: Handle<Image>,
+    pub layers: RenderLayers,
+}
 
 impl ExtractComponent for SSRenderTarget {
     type QueryData = &'static SSRenderTarget;
@@ -122,6 +127,6 @@ impl ExtractComponent for SSRenderTarget {
     fn extract_component(
         ss_render_target: bevy::ecs::query::QueryItem<'_, Self::QueryData>,
     ) -> Option<Self> {
-        Some(Self(ss_render_target.0.clone()))
+        Some(ss_render_target.clone())
     }
 }

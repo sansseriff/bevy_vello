@@ -96,7 +96,7 @@ impl Plugin for VelloRenderPlugin {
                 Material2dPlugin::<VelloCanvasMaterial>::default(),
                 ExtractComponentPlugin::<SSRenderTarget>::default(),
             ))
-            .add_systems(Startup, systems::setup_ss_rendertarget)
+            .add_systems(Startup, systems::setup_ss_rendertargets)
             .add_systems(
                 Update,
                 (systems::resize_rendertargets, systems::hide_when_empty),
