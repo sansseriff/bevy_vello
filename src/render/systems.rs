@@ -59,7 +59,7 @@ pub fn setup_image(images: &mut Assets<Image>, width: u32, height: u32) -> Handl
     images.add(image)
 }
 
-// sort_render_items removed; items are processed directly per camera in render_frame
+// Legacy sort_render_items removed. Its semantics (world vs screen split, z ascending within each, screen drawn last) are now performed inline per camera in render_frame.
 
 /// Transforms all the vectors extracted from the game world and places them in
 /// a scene, and renders the scene to a texture with WGPU
