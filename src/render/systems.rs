@@ -92,88 +92,136 @@ pub fn render_frame(
             let cam_layers = cam_layers_opt.cloned().unwrap_or_default();
             // Only process if camera layers intersect target layers
             if !cam_layers.intersects(&ss_render_target.layers) { continue; }
+            // Collect items + z for sorting
+            enum LocalItem<'a> {
+                Scene { scene: &'a ExtractedVelloScene, affine: Affine, z: f32 },
+                #[cfg(feature = "svg")] Svg { svg: &'a ExtractedVelloSvg, affine: Affine, z: f32 },
+                #[cfg(feature = "lottie")] Lottie { lottie: &'a ExtractedLottieAsset, affine: Affine, z: f32 },
+                #[cfg(feature = "text")] Text { text: &'a ExtractedVelloText, affine: Affine, z: f32 },
+            }
+            let mut world_items: Vec<LocalItem> = Vec::new();
+            let mut screen_items: Vec<LocalItem> = Vec::new();
 
-            // Scenes
+            // Helper closure computing scene affine (inlined from removed code)
+            let compute_scene_affine = |sc: &ExtractedVelloScene| {
+                let world_transform = sc.transform;
+                let is_scaled = sc.skip_scaling.is_none();
+                let (pixels_x, pixels_y) = (viewport_size.x as f32, viewport_size.y as f32);
+                let ndc_to_pixels_matrix = Mat4::from_cols_array_2d(&[
+                    [pixels_x / 2.0, 0.0, 0.0, pixels_x / 2.0],
+                    [0.0, pixels_y / 2.0, 0.0, pixels_y / 2.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ]).transpose();
+                if sc.ui_node.is_some() || sc.screen_space.is_some() {
+                    let mut model_matrix = world_transform.compute_matrix();
+                    if is_scaled { model_matrix *= Mat4::from_scale(Vec3::splat(screen_scale.0)); }
+                    let cols = model_matrix.to_cols_array();
+                    Affine::new([
+                        cols[0] as f64, cols[1] as f64, cols[4] as f64, cols[5] as f64, cols[12] as f64, cols[13] as f64
+                    ])
+                } else {
+                    let mut model_matrix = world_transform.compute_matrix();
+                    if is_scaled { model_matrix *= Mat4::from_scale(Vec3::splat(world_scale.0)); }
+                    model_matrix.w_axis.y *= -1.0;
+                    let (projection_mat, view_mat) = {
+                        let mut view_mat = view.world_from_view.compute_matrix();
+                        view_mat.w_axis.y *= -1.0;
+                        (view.clip_from_view, view_mat)
+                    };
+                    let view_proj_matrix = projection_mat * view_mat.inverse();
+                    let raw_transform = ndc_to_pixels_matrix * view_proj_matrix * model_matrix;
+                    let cols = raw_transform.to_cols_array();
+                    Affine::new([
+                        cols[0] as f64, -cols[1] as f64, -cols[4] as f64, cols[5] as f64, cols[12] as f64, cols[13] as f64
+                    ])
+                }
+            };
+
             for scene in scenes.iter() {
                 if !scene.layers.intersects(&ss_render_target.layers) { continue; }
-                // compute affine analogous to old logic (world vs screen)
-                let affine = {
-                    let world_transform = scene.transform;
-                    let is_scaled = scene.skip_scaling.is_none();
-                    let (pixels_x, pixels_y) = (viewport_size.x as f32, viewport_size.y as f32);
-                    let ndc_to_pixels_matrix = Mat4::from_cols_array_2d(&[
-                        [pixels_x / 2.0, 0.0, 0.0, pixels_x / 2.0],
-                        [0.0, pixels_y / 2.0, 0.0, pixels_y / 2.0],
-                        [0.0, 0.0, 1.0, 0.0],
-                        [0.0, 0.0, 0.0, 1.0],
-                    ]).transpose();
-                    if scene.ui_node.is_some() || scene.screen_space.is_some() {
-                        let mut model_matrix = world_transform.compute_matrix();
-                        if is_scaled { model_matrix *= Mat4::from_scale(Vec3::splat(screen_scale.0)); }
-                        let cols = model_matrix.to_cols_array();
-                        Affine::new([
-                            cols[0] as f64, cols[1] as f64, cols[4] as f64, cols[5] as f64, cols[12] as f64, cols[13] as f64
-                        ])
-                    } else {
-                        let mut model_matrix = world_transform.compute_matrix();
-                        if is_scaled { model_matrix *= Mat4::from_scale(Vec3::splat(world_scale.0)); }
-                        model_matrix.w_axis.y *= -1.0;
-                        let (projection_mat, view_mat) = {
-                            let mut view_mat = view.world_from_view.compute_matrix();
-                            view_mat.w_axis.y *= -1.0;
-                            (view.clip_from_view, view_mat)
-                        };
-                        let view_proj_matrix = projection_mat * view_mat.inverse();
-                        let raw_transform = ndc_to_pixels_matrix * view_proj_matrix * model_matrix;
-                        let cols = raw_transform.to_cols_array();
-                        Affine::new([
-                            cols[0] as f64, -cols[1] as f64, -cols[4] as f64, cols[5] as f64, cols[12] as f64, cols[13] as f64
-                        ])
-                    }
-                };
-                scene_buffer.append(&scene.scene, Some(affine));
+                let affine = compute_scene_affine(scene);
+                let screen = scene.ui_node.is_some() || scene.screen_space.is_some();
+                let z = if screen { scene.z_index.map(|z| z.0 as f32).unwrap_or(scene.transform.translation().z) } else { scene.transform.translation().z };
+                let item = LocalItem::Scene { scene, affine, z };
+                if screen { screen_items.push(item); } else { world_items.push(item); }
             }
 
             #[cfg(feature = "svg")]
             for svg in svgs.iter() {
-                // assume svg shares same layer logic via camera->target; further layer filtering if needed
-                let affine = svg.compute_affine(view, svg.transform, viewport_size, world_scale.0, screen_scale.0);
                 if svg.alpha <= 0.0 { continue; }
-                if svg.alpha < 1.0 {
-                    scene_buffer.push_layer(
-                        vello::peniko::Mix::Normal,
-                        svg.alpha,
-                        affine,
-                        &vello::kurbo::Rect::new(0.0, 0.0, svg.asset.width as f64, svg.asset.height as f64),
-                    );
-                }
-                scene_buffer.append(&svg.asset.scene, Some(affine));
-                if svg.alpha < 1.0 { scene_buffer.pop_layer(); }
+                let affine = svg.compute_affine(view, svg.transform, viewport_size, world_scale.0, screen_scale.0);
+                let screen = svg.ui_node.is_some() || svg.screen_space.is_some();
+                let z = if screen { svg.z_index.map(|z| z.0 as f32).unwrap_or(svg.transform.translation().z) } else { svg.transform.translation().z };
+                let item = LocalItem::Svg { svg, affine, z };
+                if screen { screen_items.push(item); } else { world_items.push(item); }
             }
 
             #[cfg(feature = "lottie")]
             for lottie in lotties.iter() {
-                let affine = lottie.compute_affine(view, lottie.transform, viewport_size, world_scale.0, screen_scale.0);
                 if lottie.alpha <= 0.0 { continue; }
-                if lottie.alpha < 1.0 {
-                    scene_buffer.push_layer(
-                        vello::peniko::Mix::Normal,
-                        lottie.alpha,
-                        affine,
-                        &vello::kurbo::Rect::new(0.0, 0.0, lottie.asset.width as f64, lottie.asset.height as f64),
-                    );
-                }
-                let recolored = lottie.theme.as_ref().map(|cs| cs.recolor(&lottie.asset.composition));
-                let animation = recolored.as_ref().unwrap_or(&lottie.asset.composition);
-                velato_renderer.append(animation, lottie.playhead as f64, affine, 1.0, &mut scene_buffer);
-                if lottie.alpha < 1.0 { scene_buffer.pop_layer(); }
+                let affine = lottie.compute_affine(view, lottie.transform, viewport_size, world_scale.0, screen_scale.0);
+                let screen = lottie.ui_node.is_some() || lottie.screen_space.is_some();
+                let z = if screen { lottie.z_index.map(|z| z.0 as f32).unwrap_or(lottie.transform.translation().z) } else { lottie.transform.translation().z };
+                let item = LocalItem::Lottie { lottie, affine, z };
+                if screen { screen_items.push(item); } else { world_items.push(item); }
             }
 
             #[cfg(feature = "text")]
             for text in texts.iter() {
                 let affine = text.compute_affine(view, viewport_size, world_scale.0, screen_scale.0);
-                if let Some(font) = font_render_assets.get(text.text.style.font.id()) {
-                    font.render(&mut scene_buffer, affine, &text.text, text.text_anchor);
+                let screen = text.ui_node.is_some() || text.screen_space.is_some();
+                let z = if screen { text.z_index.map(|z| z.0 as f32).unwrap_or(text.transform.translation().z) } else { text.transform.translation().z };
+                let item = LocalItem::Text { text, affine, z };
+                if screen { screen_items.push(item); } else { world_items.push(item); }
+            }
+
+            // Helper to get z from LocalItem
+            let z_of = |item: &LocalItem| -> f32 { match item { LocalItem::Scene{z,..} => *z, #[cfg(feature="svg")] LocalItem::Svg{z,..} => *z, #[cfg(feature="lottie")] LocalItem::Lottie{z,..} => *z, #[cfg(feature="text")] LocalItem::Text{z,..} => *z } };
+            // Sort world (ascending z) and screen (ascending z) so screen items draw last (on top)
+            world_items.sort_unstable_by(|a, b| z_of(a).partial_cmp(&z_of(b)).unwrap_or(std::cmp::Ordering::Equal));
+            screen_items.sort_unstable_by(|a, b| z_of(a).partial_cmp(&z_of(b)).unwrap_or(std::cmp::Ordering::Equal));
+
+            // Draw world then screen
+            for item in world_items.into_iter().chain(screen_items.into_iter()) {
+                match item {
+                    LocalItem::Scene { scene, affine, .. } => {
+                        scene_buffer.append(&scene.scene, Some(affine));
+                    }
+                    #[cfg(feature = "svg")]
+                    LocalItem::Svg { svg, affine, .. } => {
+                        if svg.alpha < 1.0 {
+                            scene_buffer.push_layer(
+                                vello::peniko::Mix::Normal,
+                                svg.alpha,
+                                affine,
+                                &vello::kurbo::Rect::new(0.0, 0.0, svg.asset.width as f64, svg.asset.height as f64),
+                            );
+                        }
+                        scene_buffer.append(&svg.asset.scene, Some(affine));
+                        if svg.alpha < 1.0 { scene_buffer.pop_layer(); }
+                    }
+                    #[cfg(feature = "lottie")]
+                    LocalItem::Lottie { lottie, affine, .. } => {
+                        if lottie.alpha < 1.0 {
+                            scene_buffer.push_layer(
+                                vello::peniko::Mix::Normal,
+                                lottie.alpha,
+                                affine,
+                                &vello::kurbo::Rect::new(0.0, 0.0, lottie.asset.width as f64, lottie.asset.height as f64),
+                            );
+                        }
+                        let recolored = lottie.theme.as_ref().map(|cs| cs.recolor(&lottie.asset.composition));
+                        let animation = recolored.as_ref().unwrap_or(&lottie.asset.composition);
+                        velato_renderer.append(animation, lottie.playhead as f64, affine, 1.0, &mut scene_buffer);
+                        if lottie.alpha < 1.0 { scene_buffer.pop_layer(); }
+                    }
+                    #[cfg(feature = "text")]
+                    LocalItem::Text { text, affine, .. } => {
+                        if let Some(font) = font_render_assets.get(text.text.style.font.id()) {
+                            font.render(&mut scene_buffer, affine, &text.text, text.text_anchor);
+                        }
+                    }
                 }
             }
         }
