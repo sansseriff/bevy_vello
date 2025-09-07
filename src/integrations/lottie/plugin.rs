@@ -1,6 +1,6 @@
 use bevy::{
     prelude::*,
-    render::{Render, RenderApp, RenderSet},
+    render::{Render, RenderApp},
 };
 
 use super::{
@@ -33,10 +33,6 @@ impl Plugin for LottieIntegrationPlugin {
             .add_systems(
                 ExtractSchedule,
                 render::extract_lottie_assets.in_set(VelloExtractStep::ExtractAssets),
-            )
-            .add_systems(
-                Render,
-                (render::prepare_asset_affines).in_set(RenderSet::Prepare),
             );
     }
 }

@@ -1,6 +1,6 @@
 use bevy::{
     prelude::*,
-    render::{Render, RenderApp, RenderSet},
+    render::{Render, RenderApp},
 };
 
 use super::{
@@ -25,10 +25,6 @@ impl Plugin for SvgIntegrationPlugin {
             .add_systems(
                 ExtractSchedule,
                 render::extract_svg_assets.in_set(VelloExtractStep::ExtractAssets),
-            )
-            .add_systems(
-                Render,
-                (render::prepare_asset_affines,).in_set(RenderSet::Prepare),
             );
     }
 }

@@ -11,13 +11,13 @@ use bevy::{
 use super::{
     VelloCanvasSettings, VelloRenderSettings,
     extract::{self, SSRenderTarget},
-    prepare, systems,
+    systems,
 };
 use crate::{
     VelloView,
     render::{
-        SSRT_SHADER_HANDLE, VelloCanvasMaterial, VelloEntityCountData, VelloFrameProfileData,
-        VelloRenderQueue, VelloRenderer, VelloScreenScale, VelloWorldScale,
+    SSRT_SHADER_HANDLE, VelloCanvasMaterial, VelloEntityCountData, VelloFrameProfileData,
+    VelloRenderer, VelloScreenScale, VelloWorldScale,
         extract::VelloExtractStep,
     },
 };
@@ -59,7 +59,6 @@ impl Plugin for VelloRenderPlugin {
             .insert_resource(self.render_settings.clone())
             .init_resource::<VelloEntityCountData>()
             .init_resource::<VelloFrameProfileData>()
-            .init_resource::<VelloRenderQueue>()
             .configure_sets(
                 ExtractSchedule,
                 (VelloExtractStep::ExtractAssets, VelloExtractStep::SyncData).chain(),
@@ -75,12 +74,7 @@ impl Plugin for VelloRenderPlugin {
             )
             .add_systems(
                 Render,
-                prepare::prepare_scene_affines.in_set(RenderSet::Prepare),
-            )
-            .add_systems(
-                Render,
-                (systems::sort_render_items, systems::render_frame)
-                    .chain()
+                systems::render_frame
                     .in_set(RenderSet::Render)
                     .run_if(resource_exists::<RenderDevice>),
             )

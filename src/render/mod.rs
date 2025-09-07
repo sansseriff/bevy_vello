@@ -18,7 +18,7 @@ use bevy::{
     },
     sprite::{Material2d, Material2dKey},
 };
-use vello::{AaConfig, AaSupport, kurbo::Affine};
+use vello::{AaConfig, AaSupport};
 
 mod plugin;
 mod systems;
@@ -217,34 +217,7 @@ impl Default for VelloCanvasSettings {
 #[derive(Component, Debug, Clone, Copy)]
 pub struct SkipEncoding;
 
-/// Internally used as a prepared render asset.
-#[derive(Clone)]
-#[allow(clippy::large_enum_variant, reason = "Deferred for later")]
-pub(crate) enum VelloRenderItem {
-    #[cfg(feature = "svg")]
-    Svg {
-        affine: Affine,
-        item: crate::integrations::svg::render::ExtractedVelloSvg,
-    },
-    #[cfg(feature = "lottie")]
-    Lottie {
-        affine: Affine,
-        item: crate::integrations::lottie::render::ExtractedLottieAsset,
-    },
-    Scene {
-        affine: Affine,
-        item: extract::ExtractedVelloScene,
-    },
-    #[cfg(feature = "text")]
-    Text {
-        affine: Affine,
-        item: crate::integrations::text::render::ExtractedVelloText,
-    },
-}
-
-/// Internally used to buffer sorted assets prepared for the next frame.
-#[derive(Resource, Default, Deref, DerefMut)]
-pub(crate) struct VelloRenderQueue(Vec<VelloRenderItem>);
+// (Removed) VelloRenderItem / VelloRenderQueue: on-the-fly rendering now
 
 /// Internally used for diagnostics.
 #[derive(Resource, ExtractResource, Default, Debug, Clone, Reflect)]

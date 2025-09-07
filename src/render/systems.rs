@@ -1,6 +1,7 @@
 use bevy::{
     prelude::*,
     render::{
+        camera::ExtractedCamera,
         mesh::Indices,
         render_asset::{RenderAssetUsages, RenderAssets},
         render_resource::{
@@ -9,17 +10,17 @@ use bevy::{
         },
         renderer::{RenderDevice, RenderQueue},
         texture::GpuImage,
-        view::NoFrustumCulling,
+        view::{ExtractedView, NoFrustumCulling, RenderLayers},
     },
     sprite::MeshMaterial2d,
     window::{PrimaryWindow, Window, WindowResized},
 };
+use vello::kurbo::Affine;
 use vello::{RenderParams, Scene};
 
 use super::{
     VelloCanvasMaterial, VelloCanvasSettings, VelloEntityCountData, VelloFrameProfileData,
-    VelloRenderItem, VelloRenderQueue, VelloRenderSettings, VelloRenderer, extract::SSRenderTarget,
-    prepare::PreparedAffine,
+    VelloRenderSettings, VelloRenderer, extract::SSRenderTarget,
 };
 #[cfg(feature = "lottie")]
 use crate::integrations::lottie::render::ExtractedLottieAsset;
@@ -58,157 +59,20 @@ pub fn setup_image(images: &mut Assets<Image>, width: u32, height: u32) -> Handl
     images.add(image)
 }
 
-pub fn sort_render_items(
-    view_scenes: Query<(&PreparedAffine, &ExtractedVelloScene)>,
-    #[cfg(feature = "text")] view_text: Query<(&PreparedAffine, &ExtractedVelloText)>,
-    #[cfg(feature = "svg")] view_svgs: Query<(&PreparedAffine, &ExtractedVelloSvg)>,
-    #[cfg(feature = "lottie")] view_lotties: Query<(&PreparedAffine, &ExtractedLottieAsset)>,
-    mut final_render_queue: ResMut<VelloRenderQueue>,
-    frame_data: ResMut<VelloEntityCountData>,
-) {
-    let mut n_render_items: usize = 0;
-
-    n_render_items += frame_data.n_scenes as usize;
-
-    #[cfg(feature = "text")]
-    {
-        n_render_items += frame_data.n_texts as usize;
-    }
-
-    #[cfg(feature = "svg")]
-    {
-        n_render_items += frame_data.n_svgs as usize;
-    }
-
-    #[cfg(feature = "lottie")]
-    {
-        n_render_items += frame_data.n_lotties as usize;
-    }
-
-    // Reserve space for the render queues to avoid reallocations
-    let mut world_render_queue: Vec<(f32, VelloRenderItem)> = Vec::with_capacity(n_render_items);
-    let mut screen_render_queue: Vec<(f32, VelloRenderItem)> = Vec::with_capacity(n_render_items);
-
-    #[cfg(feature = "svg")]
-    for (&affine, asset) in view_svgs.iter() {
-        if asset.ui_node.is_some() || asset.screen_space.is_some() {
-            screen_render_queue.push((
-                asset
-                    .z_index
-                    .map_or_else(|| asset.transform.translation().z, |z| z.0 as f32),
-                VelloRenderItem::Svg {
-                    affine: *affine,
-                    item: asset.clone(),
-                },
-            ));
-        } else {
-            world_render_queue.push((
-                asset.transform.translation().z,
-                VelloRenderItem::Svg {
-                    affine: *affine,
-                    item: asset.clone(),
-                },
-            ));
-        }
-    }
-
-    #[cfg(feature = "lottie")]
-    for (&affine, asset) in view_lotties.iter() {
-        if asset.ui_node.is_some() || asset.screen_space.is_some() {
-            screen_render_queue.push((
-                asset
-                    .z_index
-                    .map_or_else(|| asset.transform.translation().z, |z| z.0 as f32),
-                VelloRenderItem::Lottie {
-                    affine: *affine,
-                    item: asset.clone(),
-                },
-            ));
-        } else {
-            world_render_queue.push((
-                asset.transform.translation().z,
-                VelloRenderItem::Lottie {
-                    affine: *affine,
-                    item: asset.clone(),
-                },
-            ));
-        }
-    }
-
-    for (&affine, scene) in view_scenes.iter() {
-        if scene.ui_node.is_some() || scene.screen_space.is_some() {
-            screen_render_queue.push((
-                scene
-                    .z_index
-                    .map_or_else(|| scene.transform.translation().z, |z| z.0 as f32),
-                VelloRenderItem::Scene {
-                    affine: *affine,
-                    item: scene.clone(),
-                },
-            ));
-        } else {
-            world_render_queue.push((
-                scene.transform.translation().z,
-                VelloRenderItem::Scene {
-                    affine: *affine,
-                    item: scene.clone(),
-                },
-            ));
-        }
-    }
-
-    #[cfg(feature = "text")]
-    for (&affine, text) in view_text.iter() {
-        if text.ui_node.is_some() || text.screen_space.is_some() {
-            screen_render_queue.push((
-                text.z_index
-                    .map_or_else(|| text.transform.translation().z, |z| z.0 as f32),
-                VelloRenderItem::Text {
-                    affine: *affine,
-                    item: text.clone(),
-                },
-            ));
-        } else {
-            world_render_queue.push((
-                text.transform.translation().z,
-                VelloRenderItem::Text {
-                    affine: *affine,
-                    item: text.clone(),
-                },
-            ));
-        }
-    }
-
-    // Sort by render mode with screen space on top, then by z-index
-    world_render_queue.sort_unstable_by(|(a_z_index, _), (b_z_index, _)| {
-        a_z_index
-            .partial_cmp(b_z_index)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    screen_render_queue.sort_unstable_by(|(a_z_index, _), (b_z_index, _)| {
-        a_z_index
-            .partial_cmp(b_z_index)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    // Render queue is drained on render
-    final_render_queue.clear();
-
-    // Reserve space for the final render queue to avoid reallocations
-    final_render_queue.reserve(n_render_items);
-    final_render_queue.extend(
-        world_render_queue
-            .into_iter()
-            .chain(screen_render_queue)
-            .map(|(_, r)| r),
-    );
-}
+// sort_render_items removed; items are processed directly per camera in render_frame
 
 /// Transforms all the vectors extracted from the game world and places them in
 /// a scene, and renders the scene to a texture with WGPU
 #[allow(clippy::complexity)]
 pub fn render_frame(
     targets: Query<&SSRenderTarget>,
+    views: Query<(&ExtractedCamera, &ExtractedView, Option<&RenderLayers>), With<Camera2d>>, 
+    scenes: Query<&ExtractedVelloScene>,
+    #[cfg(feature = "svg")] svgs: Query<&ExtractedVelloSvg>,
+    #[cfg(feature = "lottie")] lotties: Query<&ExtractedLottieAsset>,
+    #[cfg(feature = "text")] texts: Query<&ExtractedVelloText>,
+    world_scale: Res<super::VelloWorldScale>,
+    screen_scale: Res<super::VelloScreenScale>,
     #[cfg(feature = "text")] font_render_assets: Res<RenderAssets<VelloFont>>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     device: Res<RenderDevice>,
@@ -216,97 +80,101 @@ pub fn render_frame(
     renderer: Res<VelloRenderer>,
     #[cfg(feature = "lottie")] mut velato_renderer: ResMut<super::VelatoRenderer>,
     render_settings: Res<VelloRenderSettings>,
-    render_queue: Res<VelloRenderQueue>,
     mut frame_profile: ResMut<VelloFrameProfileData>,
-){
+) {
     for ss_render_target in targets.iter() {
         let render_target_image = ss_render_target.image.clone();
         let gpu_image = match gpu_images.get(&render_target_image) { Some(i) => i, None => continue };
-
         let mut scene_buffer = Scene::new();
 
-        // Only render items whose layers intersect this target's layers
-        for render_item in render_queue.iter() {
-            match render_item {
-            #[cfg(feature = "lottie")]
-            VelloRenderItem::Lottie {
-                affine,
-                item:
-                    ExtractedLottieAsset {
-                        asset,
-                        alpha,
-                        theme,
-                        playhead,
-                        ..
-                    },
-            } => {
-                if *alpha <= 0.0 {
-                    continue;
-                }
-                if *alpha < 1.0 {
-                    scene_buffer.push_layer(
-                        vello::peniko::Mix::Normal,
-                        *alpha,
-                        *affine,
-                        &vello::kurbo::Rect::new(0.0, 0.0, asset.width as f64, asset.height as f64),
-                    );
-                }
-                let recolored = theme.as_ref().map(|cs| cs.recolor(&asset.composition));
-                let animation = recolored.as_ref().unwrap_or(&asset.composition);
-                velato_renderer.append(
-                    animation,
-                    *playhead as f64,
-                    *affine,
-                    1.0,
-                    &mut scene_buffer,
-                );
-                if *alpha < 1.0 {
-                    scene_buffer.pop_layer();
-                }
+        for (camera, view, cam_layers_opt) in views.iter() {
+            let viewport_size: UVec2 = camera.physical_viewport_size.unwrap();
+            let cam_layers = cam_layers_opt.cloned().unwrap_or_default();
+            // Only process if camera layers intersect target layers
+            if !cam_layers.intersects(&ss_render_target.layers) { continue; }
+
+            // Scenes
+            for scene in scenes.iter() {
+                if !scene.layers.intersects(&ss_render_target.layers) { continue; }
+                // compute affine analogous to old logic (world vs screen)
+                let affine = {
+                    let world_transform = scene.transform;
+                    let is_scaled = scene.skip_scaling.is_none();
+                    let (pixels_x, pixels_y) = (viewport_size.x as f32, viewport_size.y as f32);
+                    let ndc_to_pixels_matrix = Mat4::from_cols_array_2d(&[
+                        [pixels_x / 2.0, 0.0, 0.0, pixels_x / 2.0],
+                        [0.0, pixels_y / 2.0, 0.0, pixels_y / 2.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ]).transpose();
+                    if scene.ui_node.is_some() || scene.screen_space.is_some() {
+                        let mut model_matrix = world_transform.compute_matrix();
+                        if is_scaled { model_matrix *= Mat4::from_scale(Vec3::splat(screen_scale.0)); }
+                        let cols = model_matrix.to_cols_array();
+                        Affine::new([
+                            cols[0] as f64, cols[1] as f64, cols[4] as f64, cols[5] as f64, cols[12] as f64, cols[13] as f64
+                        ])
+                    } else {
+                        let mut model_matrix = world_transform.compute_matrix();
+                        if is_scaled { model_matrix *= Mat4::from_scale(Vec3::splat(world_scale.0)); }
+                        model_matrix.w_axis.y *= -1.0;
+                        let (projection_mat, view_mat) = {
+                            let mut view_mat = view.world_from_view.compute_matrix();
+                            view_mat.w_axis.y *= -1.0;
+                            (view.clip_from_view, view_mat)
+                        };
+                        let view_proj_matrix = projection_mat * view_mat.inverse();
+                        let raw_transform = ndc_to_pixels_matrix * view_proj_matrix * model_matrix;
+                        let cols = raw_transform.to_cols_array();
+                        Affine::new([
+                            cols[0] as f64, -cols[1] as f64, -cols[4] as f64, cols[5] as f64, cols[12] as f64, cols[13] as f64
+                        ])
+                    }
+                };
+                scene_buffer.append(&scene.scene, Some(affine));
             }
+
             #[cfg(feature = "svg")]
-            VelloRenderItem::Svg {
-                affine,
-                item: ExtractedVelloSvg { asset, alpha, .. },
-            } => {
-                // TODO: thread RenderLayers through extracted assets if needed
-                if *alpha <= 0.0 {
-                    continue;
-                }
-                if *alpha < 1.0 {
+            for svg in svgs.iter() {
+                // assume svg shares same layer logic via camera->target; further layer filtering if needed
+                let affine = svg.compute_affine(view, svg.transform, viewport_size, world_scale.0, screen_scale.0);
+                if svg.alpha <= 0.0 { continue; }
+                if svg.alpha < 1.0 {
                     scene_buffer.push_layer(
                         vello::peniko::Mix::Normal,
-                        *alpha,
-                        *affine,
-                        &vello::kurbo::Rect::new(0.0, 0.0, asset.width as f64, asset.height as f64),
+                        svg.alpha,
+                        affine,
+                        &vello::kurbo::Rect::new(0.0, 0.0, svg.asset.width as f64, svg.asset.height as f64),
                     );
                 }
-                scene_buffer.append(&asset.scene, Some(*affine));
-                if *alpha < 1.0 {
-                    scene_buffer.pop_layer();
-                }
+                scene_buffer.append(&svg.asset.scene, Some(affine));
+                if svg.alpha < 1.0 { scene_buffer.pop_layer(); }
             }
-            VelloRenderItem::Scene {
-                affine,
-                item: ExtractedVelloScene { scene, layers, .. },
-            } => {
-                // Draw only if the target fullscreen quad's layers intersect
-                if layers.intersects(&ss_render_target.layers) {
-                    scene_buffer.append(scene, Some(*affine));
+
+            #[cfg(feature = "lottie")]
+            for lottie in lotties.iter() {
+                let affine = lottie.compute_affine(view, lottie.transform, viewport_size, world_scale.0, screen_scale.0);
+                if lottie.alpha <= 0.0 { continue; }
+                if lottie.alpha < 1.0 {
+                    scene_buffer.push_layer(
+                        vello::peniko::Mix::Normal,
+                        lottie.alpha,
+                        affine,
+                        &vello::kurbo::Rect::new(0.0, 0.0, lottie.asset.width as f64, lottie.asset.height as f64),
+                    );
                 }
+                let recolored = lottie.theme.as_ref().map(|cs| cs.recolor(&lottie.asset.composition));
+                let animation = recolored.as_ref().unwrap_or(&lottie.asset.composition);
+                velato_renderer.append(animation, lottie.playhead as f64, affine, 1.0, &mut scene_buffer);
+                if lottie.alpha < 1.0 { scene_buffer.pop_layer(); }
             }
+
             #[cfg(feature = "text")]
-            VelloRenderItem::Text {
-                affine,
-                item:
-                    ExtractedVelloText {
-                        text, text_anchor, ..
-                    },
-            } => {
-                if let Some(font) = font_render_assets.get(text.style.font.id()) {
-                    font.render(&mut scene_buffer, *affine, text, *text_anchor);
+            for text in texts.iter() {
+                let affine = text.compute_affine(view, viewport_size, world_scale.0, screen_scale.0);
+                if let Some(font) = font_render_assets.get(text.text.style.font.id()) {
+                    font.render(&mut scene_buffer, affine, &text.text, text.text_anchor);
                 }
-            }
             }
         }
 
@@ -315,22 +183,18 @@ pub fn render_frame(
         frame_profile.n_clips = scene_buffer.encoding().n_clips;
         frame_profile.n_open_clips = scene_buffer.encoding().n_open_clips;
 
-        renderer
-            .lock()
-            .unwrap()
-            .render_to_texture(
-                device.wgpu_device(),
-                &queue,
-                &scene_buffer,
-                &gpu_image.texture_view,
-                &RenderParams {
-                    base_color: vello::peniko::Color::TRANSPARENT,
-                    width: gpu_image.size.width,
-                    height: gpu_image.size.height,
-                    antialiasing_method: render_settings.antialiasing,
-                },
-            )
-            .unwrap();
+        renderer.lock().unwrap().render_to_texture(
+            device.wgpu_device(),
+            &queue,
+            &scene_buffer,
+            &gpu_image.texture_view,
+            &RenderParams {
+                base_color: vello::peniko::Color::TRANSPARENT,
+                width: gpu_image.size.width,
+                height: gpu_image.size.height,
+                antialiasing_method: render_settings.antialiasing,
+            },
+        ).unwrap();
     }
 }
 
@@ -393,6 +257,8 @@ pub fn resize_rendertargets(
         resize_by_window.insert(ev.window, (ev.width as u32, ev.height as u32));
     }
 
+    // info!("resizeing: {resize_by_window:?}");
+
     // Fallback size from primary
     let (fb_w, fb_h) = {
         // Provide a dummy Query<&Camera> for get_viewport_size with no filtering
@@ -427,6 +293,8 @@ pub fn resize_rendertargets(
         tracing::debug!(
             size = format!("Resized Vello render image to {:?}", (width, height))
         );
+
+        info!("Resized Vello render image to {:?}", (width, height));
     }
 }
 
@@ -442,6 +310,7 @@ pub fn setup_ss_rendertargets(
     camera_query: Query<&Camera, With<VelloView>>,
 ) {
     let (width, height) = get_viewport_size(camera_query, window);
+    info!("this is the viewport size: {width}x{height}");
 
     let mesh_handle = render_target_mesh_handle.get_or_insert_with(|| {
         let mut rendertarget_quad = Mesh::new(
@@ -458,7 +327,7 @@ pub fn setup_ss_rendertargets(
         ];
         rendertarget_quad.insert_attribute(Mesh::ATTRIBUTE_POSITION, verts);
 
-        let uv_pos = vec![[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [1.0, 1.0]];
+    let uv_pos = vec![[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]; // corrected UVs
         rendertarget_quad.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv_pos);
 
         let indices = vec![0, 1, 2, 0, 2, 3];

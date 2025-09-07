@@ -16,10 +16,7 @@ use super::{
 use crate::{
     VelloScreenSpace,
     prelude::*,
-    render::{
-        SkipScaling, VelloEntityCountData, VelloScreenScale, VelloWorldScale,
-        prepare::{PrepareRenderInstance, PreparedAffine, PreparedTransform},
-    },
+    render::{SkipScaling, VelloEntityCountData, VelloScreenScale, VelloWorldScale},
 };
 
 #[derive(Component, Clone)]
@@ -112,47 +109,15 @@ pub fn extract_svg_assets(
     frame_data.n_svgs = n_svgs;
 }
 
-pub fn prepare_asset_affines(
-    mut commands: Commands,
-    views: Query<(&ExtractedCamera, &ExtractedView), With<Camera2d>>,
-    mut render_entities: Query<(Entity, &ExtractedVelloSvg)>,
-    world_scale: Res<VelloWorldScale>,
-    screen_scale: Res<VelloScreenScale>,
-) {
-    for (camera, view) in views.iter() {
-        let viewport_size: UVec2 = camera.physical_viewport_size.unwrap();
-        for (entity, render_entity) in render_entities.iter_mut() {
-            // Prepare render data needed for the subsequent render system
-            let final_transform = render_entity.final_transform();
-            let affine = render_entity.scene_affine(
-                view,
-                *final_transform,
-                viewport_size,
-                world_scale.0,
-                screen_scale.0,
-            );
-            commands.entity(entity).insert((affine, final_transform));
-        }
-    }
-}
-
-impl PrepareRenderInstance for ExtractedVelloSvg {
-    fn final_transform(&self) -> PreparedTransform {
-        PreparedTransform(self.asset_anchor.compute(
-            self.asset.width,
-            self.asset.height,
-            &self.transform,
-        ))
-    }
-
-    fn scene_affine(
+impl ExtractedVelloSvg {
+    pub fn compute_affine(
         &self,
         view: &ExtractedView,
         world_transform: GlobalTransform,
         viewport_size: UVec2,
         world_scale: f32,
         screen_scale: f32,
-    ) -> PreparedAffine {
+    ) -> Affine {
         let mut local_center_matrix = self.asset.local_transform_center.compute_matrix().inverse();
         let is_scaled = self.skip_scaling.is_none();
 
@@ -268,6 +233,6 @@ impl PrepareRenderInstance for ExtractedVelloSvg {
             ]
         };
 
-        PreparedAffine(Affine::new(transform))
+    Affine::new(transform)
     }
 }

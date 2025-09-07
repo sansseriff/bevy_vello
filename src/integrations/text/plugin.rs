@@ -1,6 +1,6 @@
 use bevy::{
     prelude::*,
-    render::{Render, RenderApp, RenderSet, render_asset::RenderAssetPlugin},
+    render::{Render, RenderApp, render_asset::RenderAssetPlugin},
 };
 
 use super::{
@@ -54,9 +54,6 @@ impl Plugin for VelloTextIntegrationPlugin {
                 ExtractSchedule,
                 render::extract_text.in_set(VelloExtractStep::ExtractAssets),
             )
-            .add_systems(
-                Render,
-                render::prepare_text_affines.in_set(RenderSet::Prepare),
-            );
+            ;
     }
 }
